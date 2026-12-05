@@ -1,0 +1,129 @@
+# Build 01-project from raeva.lock with the network cut off.
+#
+# raeva.lock pins every file the build reads, the plugins and the files
+# Surefire resolves while the tests run included, so the offline job needs
+# nothing that was not fetched and checked online. raeva.toml and
+# raeva.lock come from `raeva sync --build test` run with Maven 3.9.16;
+# the offline job installs that Maven (see "Install Maven" below).
+#
+# The seed job checks the lock online and saves the locked files as a raeva
+# seed (raeva-io/raeva docs/ci.md, "Seed the store and the Maven
+# repository"). The offline job restores the seed and runs the tests in a
+# network namespace with no route out, so Maven and raeva can reach nothing
+# but loopback.
+name: raeva offline build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: 01-project
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: raeva-io/setup-raeva@ff53a748781325a8a1276d5f4049d8d3f8b89617 # v1.0.5
+        with:
+          version: 0.7.0-rc.1
+          cache: "false"
+      - id: key
+        run: echo "key=$(raeva seed key)" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/seed
+          key: ${{ steps.key.outputs.key }}
+      - name: Restore the seed
+        id: restore
+        if: steps.cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        run: raeva seed restore "$RUNNER_TEMP/seed"
+      - name: Check the lock and fetch what it pins
+        run: raeva sync --frozen
+      - name: Save a seed
+        if: steps.cache.outputs.cache-hit != 'true' || steps.restore.outcome != 'success'
+        run: |
+          rm -rf -- "${RUNNER_TEMP:?}/seed"
+          raeva seed save "$RUNNER_TEMP/seed"
+      - if: steps.cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/seed
+          key: ${{ steps.key.outputs.key }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: raeva-seed
+          path: ${{ runner.temp }}/seed
+          include-hidden-files: true
+          retention-days: 1
+
+  offline:
+    needs: seed
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: 01-project
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: raeva-io/setup-raeva@ff53a748781325a8a1276d5f4049d8d3f8b89617 # v1.0.5
+        with:
+          version: 0.7.0-rc.1
+          cache: "false"
+      # raeva.lock locks the build for the Maven that runs it (raeva.toml
+      # [lock] maven). Install that release here rather than take the
+      # runner image's, which moves when the image is updated; raise both
+      # together, with raeva sync --build test.
+      # Not 3.10.2: under it the demo's maven-lockfile 5.18.4 corrupts dynamic-resolutions.json (fixed in 5.18.5).
+      - name: Install Maven 3.9.16
+        env:
+          MAVEN_VERSION: 3.9.16
+          MAVEN_SHA512: 831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --tlsv1.2 -fsSL -o maven.tar.gz \
+            "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/$MAVEN_VERSION/apache-maven-$MAVEN_VERSION-bin.tar.gz"
+          echo "$MAVEN_SHA512  maven.tar.gz" | sha512sum -c -
+          tar -xzf maven.tar.gz
+          echo "$RUNNER_TEMP/apache-maven-$MAVEN_VERSION/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: raeva-seed
+          path: ${{ runner.temp }}/seed
+      - name: Maven Central answers outside the namespace
+        run: curl -sS -o /dev/null -w '%{http_code}\n' --max-time 20 https://repo.maven.apache.org/maven2/
+      # Ubuntu 24.04 refuses unprivileged user namespaces by default.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Restore the seed and run the tests with no network
+        run: |
+          unshare -rn bash -euo pipefail -c '
+            ip link set lo up
+            if curl -sS -o /dev/null --max-time 20 https://repo.maven.apache.org/maven2/; then
+              echo "Maven Central answered: the network is not blocked"; exit 1
+            fi
+            echo "Maven Central is unreachable here, as intended"
+            raeva seed restore "$RUNNER_TEMP/seed"
+            raeva --version
+            mvn --version
+            raeva mvn -B test
+          '

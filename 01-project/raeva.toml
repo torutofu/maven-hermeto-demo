@@ -1,0 +1,5 @@
+[plugins]
+lock = true
+
+[lock]
+maven = "3.9.16"
